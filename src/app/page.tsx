@@ -47,7 +47,7 @@ import { ProfileSettingsView } from '@/components/profile/ProfileSettingsView';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { AuthModal } from '@/components/auth/AuthModal';
 import { SavingsView } from '@/components/savings/SavingsView';
-import { TEMPLATE_CATEGORIES } from '@/lib/sample-data';
+import { DEFAULT_CATEGORIES, TEMPLATE_CATEGORIES } from '@/lib/sample-data';
 import { Calendar, RotateCcw } from 'lucide-react';
 
 export default function DompetKuApp() {
@@ -80,6 +80,7 @@ export default function DompetKuApp() {
   const [totalGoldGrams, setTotalGoldGrams] = useState<number>(0);
   const [totalGoldEstimatedValue, setTotalGoldEstimatedValue] = useState<number>(0);
   const [isLoading, setIsLoading] = useState(true);
+  const [isDataHydrated, setIsDataHydrated] = useState(false);
 
   // Modals & Dialog State
   const [isAddTxModalOpen, setIsAddTxModalOpen] = useState(false);
@@ -117,61 +118,132 @@ export default function DompetKuApp() {
     sortBy: 'date-desc',
   });
 
+  // Push local cached data to server to revive cold serverless container
+  const syncLocalToServer = useCallback(async (stateToSync: any) => {
+    try {
+      await fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: stateToSync }),
+      });
+    } catch (e) {
+      // Offline fallback
+    }
+  }, []);
+
   // Load all initial data for the current user
   const loadData = useCallback(async (userId?: string) => {
     try {
       setIsLoading(true);
       const userQuery = userId ? `?userId=${userId}` : '';
-
-      // Local caching fallback per user
       const cacheKey = userId ? `dompetku-cache-${userId}` : 'dompetku-cache-default';
+
+      // 1. Instantly hydrate from local cache so UI is never blank
       let localCached: any = null;
       try {
         const raw = localStorage.getItem(cacheKey);
         if (raw) localCached = JSON.parse(raw);
       } catch (e) {}
 
-      const [txRes, catRes, budgetRes, savingsRes] = await Promise.all([
-        fetch(`/api/transactions${userQuery}`),
-        fetch(`/api/categories${userQuery}`),
-        fetch(`/api/budgets${userQuery}`),
-        fetch(`/api/savings${userQuery}`),
-      ]);
+      if (localCached) {
+        if (Array.isArray(localCached.transactions) && localCached.transactions.length > 0) {
+          setTransactions(localCached.transactions.filter((t: any) => !userId || t.userId === userId));
+        }
+        if (Array.isArray(localCached.categories) && localCached.categories.length > 0) {
+          setCategories(localCached.categories);
+        }
+        if (localCached.monthlyBudgets && typeof localCached.monthlyBudgets === 'object') {
+          setMonthlyBudgets(localCached.monthlyBudgets);
+        }
+        if (Array.isArray(localCached.savingsGoals)) setSavingsGoals(localCached.savingsGoals);
+        if (Array.isArray(localCached.savingsTransactions)) setSavingsTransactions(localCached.savingsTransactions);
+        if (typeof localCached.totalSavings === 'number') setTotalSavings(localCached.totalSavings);
+        if (typeof localCached.savingsThisMonth === 'number') setSavingsThisMonth(localCached.savingsThisMonth);
+        if (Array.isArray(localCached.goldSavings)) setGoldSavings(localCached.goldSavings);
+        if (Array.isArray(localCached.goldTransactions)) setGoldTransactions(localCached.goldTransactions);
+        if (typeof localCached.totalGoldGrams === 'number') setTotalGoldGrams(localCached.totalGoldGrams);
+        if (typeof localCached.totalGoldEstimatedValue === 'number') setTotalGoldEstimatedValue(localCached.totalGoldEstimatedValue);
+        setIsDataHydrated(true);
+      }
 
-      const [txData, catData, budgetData, savingsData] = await Promise.all([
-        txRes.json(),
-        catRes.json(),
-        budgetRes.json(),
-        savingsRes.json(),
-      ]);
+      // 2. Fetch server data with safe fallbacks
+      let txData: any = { success: false, data: [] };
+      let catData: any = { success: false, data: [] };
+      let budgetData: any = { success: false, data: {} };
+      let savingsData: any = { success: false, data: null };
 
-      if (txData.success && Array.isArray(txData.data)) {
+      try {
+        const [txRes, catRes, budgetRes, savingsRes] = await Promise.all([
+          fetch(`/api/transactions${userQuery}`).catch(() => null),
+          fetch(`/api/categories${userQuery}`).catch(() => null),
+          fetch(`/api/budgets${userQuery}`).catch(() => null),
+          fetch(`/api/savings${userQuery}`).catch(() => null),
+        ]);
+
+        if (txRes && txRes.ok) txData = await txRes.json().catch(() => ({ success: false, data: [] }));
+        if (catRes && catRes.ok) catData = await catRes.json().catch(() => ({ success: false, data: [] }));
+        if (budgetRes && budgetRes.ok) budgetData = await budgetRes.json().catch(() => ({ success: false, data: {} }));
+        if (savingsRes && savingsRes.ok) savingsData = await savingsRes.json().catch(() => ({ success: false, data: null }));
+      } catch (fetchErr) {
+        console.warn('Network or server unreachable, keeping offline cached data.');
+      }
+
+      let shouldSyncToServer = false;
+
+      // TRANSACTIONS: NEVER overwrite populated local cache with empty server data
+      if (txData.success && Array.isArray(txData.data) && txData.data.length > 0) {
         setTransactions(txData.data);
-      } else if (localCached?.transactions) {
+      } else if (localCached?.transactions && localCached.transactions.length > 0) {
         setTransactions(localCached.transactions.filter((t: any) => !userId || t.userId === userId));
+        shouldSyncToServer = true;
       }
 
-      if (catData.success && Array.isArray(catData.data)) {
+      // CATEGORIES: NEVER overwrite with empty array
+      if (catData.success && Array.isArray(catData.data) && catData.data.length > 0) {
         setCategories(catData.data);
-      } else if (localCached?.categories) {
+      } else if (localCached?.categories && localCached.categories.length > 0) {
         setCategories(localCached.categories);
+        shouldSyncToServer = true;
+      } else {
+        setCategories(DEFAULT_CATEGORIES);
+        shouldSyncToServer = true;
       }
 
-      if (budgetData.success && typeof budgetData.data === 'object' && budgetData.data !== null) {
+      // MONTHLY BUDGETS
+      if (budgetData.success && typeof budgetData.data === 'object' && budgetData.data !== null && Object.keys(budgetData.data).length > 0) {
         setMonthlyBudgets(budgetData.data);
-      } else if (localCached?.monthlyBudgets) {
+      } else if (localCached?.monthlyBudgets && Object.keys(localCached.monthlyBudgets).length > 0) {
         setMonthlyBudgets(localCached.monthlyBudgets);
+        shouldSyncToServer = true;
       }
 
+      // SAVINGS & GOLD
       if (savingsData.success && savingsData.data) {
-        setSavingsGoals(Array.isArray(savingsData.data.goals) ? savingsData.data.goals : []);
-        setSavingsTransactions(Array.isArray(savingsData.data.transactions) ? savingsData.data.transactions : []);
-        setTotalSavings(typeof savingsData.data.totalSavings === 'number' ? savingsData.data.totalSavings : 0);
-        setSavingsThisMonth(typeof savingsData.data.savingsThisMonth === 'number' ? savingsData.data.savingsThisMonth : 0);
-        setGoldSavings(Array.isArray(savingsData.data.goldSavings) ? savingsData.data.goldSavings : []);
-        setGoldTransactions(Array.isArray(savingsData.data.goldTransactions) ? savingsData.data.goldTransactions : []);
-        setTotalGoldGrams(typeof savingsData.data.totalGoldGrams === 'number' ? savingsData.data.totalGoldGrams : 0);
-        setTotalGoldEstimatedValue(typeof savingsData.data.totalGoldEstimatedValue === 'number' ? savingsData.data.totalGoldEstimatedValue : 0);
+        const hasServerSavings = (savingsData.data.goals && savingsData.data.goals.length > 0) ||
+          (savingsData.data.transactions && savingsData.data.transactions.length > 0) ||
+          (savingsData.data.goldSavings && savingsData.data.goldSavings.length > 0);
+
+        if (hasServerSavings) {
+          setSavingsGoals(Array.isArray(savingsData.data.goals) ? savingsData.data.goals : []);
+          setSavingsTransactions(Array.isArray(savingsData.data.transactions) ? savingsData.data.transactions : []);
+          setTotalSavings(typeof savingsData.data.totalSavings === 'number' ? savingsData.data.totalSavings : 0);
+          setSavingsThisMonth(typeof savingsData.data.savingsThisMonth === 'number' ? savingsData.data.savingsThisMonth : 0);
+          setGoldSavings(Array.isArray(savingsData.data.goldSavings) ? savingsData.data.goldSavings : []);
+          setGoldTransactions(Array.isArray(savingsData.data.goldTransactions) ? savingsData.data.goldTransactions : []);
+          setTotalGoldGrams(typeof savingsData.data.totalGoldGrams === 'number' ? savingsData.data.totalGoldGrams : 0);
+          setTotalGoldEstimatedValue(typeof savingsData.data.totalGoldEstimatedValue === 'number' ? savingsData.data.totalGoldEstimatedValue : 0);
+        } else if (localCached && (localCached.savingsGoals?.length > 0 || localCached.savingsTransactions?.length > 0 || localCached.goldSavings?.length > 0)) {
+          // Preserve local savings
+          setSavingsGoals(localCached.savingsGoals || []);
+          setSavingsTransactions(localCached.savingsTransactions || []);
+          setTotalSavings(localCached.totalSavings || 0);
+          setSavingsThisMonth(localCached.savingsThisMonth || 0);
+          setGoldSavings(localCached.goldSavings || []);
+          setGoldTransactions(localCached.goldTransactions || []);
+          setTotalGoldGrams(localCached.totalGoldGrams || 0);
+          setTotalGoldEstimatedValue(localCached.totalGoldEstimatedValue || 0);
+          shouldSyncToServer = true;
+        }
       } else if (localCached) {
         setSavingsGoals(localCached.savingsGoals || []);
         setSavingsTransactions(localCached.savingsTransactions || []);
@@ -182,18 +254,38 @@ export default function DompetKuApp() {
         setTotalGoldGrams(localCached.totalGoldGrams || 0);
         setTotalGoldEstimatedValue(localCached.totalGoldEstimatedValue || 0);
       }
+
+      setIsDataHydrated(true);
+
+      // If server was fresh/empty and client has data, auto-restore server storage
+      if (shouldSyncToServer && localCached) {
+        syncLocalToServer(localCached);
+      }
     } catch (error) {
       console.error('Error loading DompetKu data:', error);
     } finally {
       setIsLoading(false);
+      setIsDataHydrated(true);
     }
-  }, []);
+  }, [syncLocalToServer]);
 
-  // Synchronize local cache for the active user
+  // Synchronize local cache for the active user (Protected against accidental empty overwrites)
   useEffect(() => {
-    if (!isMounted || !currentUser) return;
+    if (!isMounted || !currentUser || !isDataHydrated) return;
     try {
       const cacheKey = `dompetku-cache-${currentUser.id}`;
+
+      // Protection: if state transactions is empty, but localStorage has existing transactions, do not wipe
+      const rawExisting = localStorage.getItem(cacheKey);
+      if (rawExisting && transactions.length === 0) {
+        try {
+          const parsedExisting = JSON.parse(rawExisting);
+          if (Array.isArray(parsedExisting.transactions) && parsedExisting.transactions.length > 0) {
+            return;
+          }
+        } catch (e) {}
+      }
+
       localStorage.setItem(
         cacheKey,
         JSON.stringify({
@@ -214,6 +306,7 @@ export default function DompetKuApp() {
   }, [
     isMounted,
     currentUser,
+    isDataHydrated,
     transactions,
     categories,
     monthlyBudgets,
@@ -595,7 +688,7 @@ export default function DompetKuApp() {
     return list;
   }, [transactions, txFilter]);
 
-  // Transaction CRUD handlers
+  // Transaction CRUD handlers (Optimistic & Offline-Resilient)
   const handleSaveTransaction = async (
     data: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>
   ) => {
@@ -605,34 +698,67 @@ export default function DompetKuApp() {
     };
 
     if (editingTransaction) {
-      const res = await fetch(`/api/transactions/${editingTransaction.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.message);
+      const updatedTx: Transaction = {
+        ...editingTransaction,
+        ...payload,
+        updatedAt: new Date().toISOString(),
+      };
 
       setTransactions((prev) =>
-        prev.map((t) => (t.id === editingTransaction.id ? result.data : t))
+        prev.map((t) => (t.id === editingTransaction.id ? updatedTx : t))
       );
       setEditingTransaction(null);
+
+      try {
+        const res = await fetch(`/api/transactions/${editingTransaction.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (res.ok && result.data) {
+          setTransactions((prev) =>
+            prev.map((t) => (t.id === editingTransaction.id ? result.data : t))
+          );
+        }
+      } catch (e) {
+        // Keep optimistic state update
+      }
     } else {
-      const res = await fetch('/api/transactions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.message);
+      const localId = `tx-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+      const now = new Date().toISOString();
+      const localTx: Transaction = {
+        ...payload,
+        id: localId,
+        createdAt: now,
+        updatedAt: now,
+      };
 
-      setTransactions((prev) => [result.data, ...prev]);
+      setTransactions((prev) => [localTx, ...prev]);
 
-      confetti({
-        particleCount: 40,
-        spread: 60,
-        origin: { y: 0.8 },
-      });
+      try {
+        confetti({
+          particleCount: 40,
+          spread: 60,
+          origin: { y: 0.8 },
+        });
+      } catch (e) {}
+
+      try {
+        const res = await fetch('/api/transactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (res.ok && result.data) {
+          setTransactions((prev) =>
+            prev.map((t) => (t.id === localId ? result.data : t))
+          );
+        }
+      } catch (e) {
+        // Keep optimistic local transaction - offline safe!
+      }
     }
   };
 
@@ -679,7 +805,7 @@ export default function DompetKuApp() {
     });
   };
 
-  // Category CRUD handlers
+  // Category CRUD handlers (Optimistic & Offline-Resilient)
   const handleSaveCategory = async (data: Omit<Category, 'id'>) => {
     const payload = {
       ...data,
@@ -687,28 +813,49 @@ export default function DompetKuApp() {
     };
 
     if (editingCategory) {
-      const res = await fetch('/api/categories', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: editingCategory.id, ...payload }),
-      });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.message);
-
+      const updatedCat: Category = {
+        ...editingCategory,
+        ...payload,
+      };
       setCategories((prev) =>
-        prev.map((c) => (c.id === editingCategory.id ? result.data : c))
+        prev.map((c) => (c.id === editingCategory.id ? updatedCat : c))
       );
       setEditingCategory(null);
-    } else {
-      const res = await fetch('/api/categories', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.message);
 
-      setCategories((prev) => [...prev, result.data]);
+      try {
+        const res = await fetch('/api/categories', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: editingCategory.id, ...payload }),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (res.ok && result.data) {
+          setCategories((prev) =>
+            prev.map((c) => (c.id === editingCategory.id ? result.data : c))
+          );
+        }
+      } catch (e) {}
+    } else {
+      const localId = `cat-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const localCat: Category = {
+        id: localId,
+        ...payload,
+      };
+      setCategories((prev) => [...prev, localCat]);
+
+      try {
+        const res = await fetch('/api/categories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (res.ok && result.data) {
+          setCategories((prev) =>
+            prev.map((c) => (c.id === localId ? result.data : c))
+          );
+        }
+      } catch (e) {}
     }
   };
 
@@ -763,24 +910,23 @@ export default function DompetKuApp() {
     }
   };
 
-  // Monthly Budget Save handler
+  // Monthly Budget Save handler (Optimistic & Offline-Resilient)
   const handleSaveMonthlyBudget = async (amount: number) => {
-    const res = await fetch('/api/budgets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        monthYear: currentMonth,
-        amount,
-        userId: currentUser?.id,
-      }),
-    });
-    const result = await res.json();
-    if (!res.ok) throw new Error(result.message);
-
     setMonthlyBudgets((prev) => ({ ...prev, [currentMonth]: amount }));
+    try {
+      await fetch('/api/budgets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          monthYear: currentMonth,
+          amount,
+          userId: currentUser?.id,
+        }),
+      });
+    } catch (e) {}
   };
 
-  // Excel Export Handler
+  // Excel Export Handler (Guaranteed Never Empty with Client Data fallback)
   const handleExportExcel = async (filterParams: {
     periodLabel: string;
     month?: string;
@@ -795,6 +941,14 @@ export default function DompetKuApp() {
         body: JSON.stringify({
           ...filterParams,
           userId: currentUser?.id,
+          clientData: {
+            transactions,
+            categories,
+            monthlyBudgets,
+            savingsGoals,
+            savingsTransactions,
+            goldSavings,
+          },
         }),
       });
 

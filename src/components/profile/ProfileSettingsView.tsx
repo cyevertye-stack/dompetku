@@ -22,6 +22,7 @@ import {
 import { ThemeMode, User } from '@/lib/types';
 import { formatRupiah } from '@/lib/formatters';
 import { BackupRestore } from '../settings/BackupRestore';
+import { DatabaseStatusCard } from '../settings/DatabaseStatusCard';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 
 interface ProfileSettingsViewProps {
@@ -422,6 +423,15 @@ export function ProfileSettingsView({
           </button>
         </div>
       </div>
+
+      {/* Bagian Status Database & Keamanan Penyimpanan */}
+      <DatabaseStatusCard
+        userId={currentUser?.id}
+        transactionCount={transactionCount}
+        categoryCount={categoryCount}
+        totalSavingsValue={totalSavingsValue}
+        onRefreshData={onRefreshData}
+      />
 
       {/* Bagian Cadangan & Pemulihan Data JSON */}
       <div className="space-y-4">

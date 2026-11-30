@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 import {
   AppState,
   Category,
@@ -15,12 +16,51 @@ import { DEFAULT_CATEGORIES, generateSampleTransactions } from './sample-data';
 import { getCurrentMonthString } from './formatters';
 import { hasSupabaseConfig, supabase } from './supabase';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-const DATA_FILE = path.join(DATA_DIR, 'dompetku.json');
+let lastSupabaseErrorTime = 0;
+const SUPABASE_BACKOFF_MS = 60000;
+
+export function isSupabaseTemporarilyDisabled(): boolean {
+  return Date.now() - lastSupabaseErrorTime < SUPABASE_BACKOFF_MS;
+}
+
+export function markSupabaseError(error?: any): void {
+  lastSupabaseErrorTime = Date.now();
+  if (process.env.NODE_ENV !== 'production') {
+    console.warn('Supabase offline or unreachable, switching to local offline storage:', error?.message || error);
+  }
+}
+
+// In-memory state cache to prevent data loss within a running node process
+let inMemoryState: AppState | null = null;
+
+function getDataFilePath(): string {
+  try {
+    const defaultDir = path.join(process.cwd(), 'data');
+    if (!fs.existsSync(defaultDir)) {
+      fs.mkdirSync(defaultDir, { recursive: true });
+    }
+    const testFile = path.join(defaultDir, '.write-test');
+    fs.writeFileSync(testFile, 'ok');
+    fs.unlinkSync(testFile);
+    return path.join(defaultDir, 'dompetku.json');
+  } catch (e) {
+    // Read-only filesystem (e.g. Vercel Lambda /var/task) -> use os.tmpdir()
+    const tmpDir = path.join(os.tmpdir(), 'dompetku-data');
+    if (!fs.existsSync(tmpDir)) {
+      try {
+        fs.mkdirSync(tmpDir, { recursive: true });
+      } catch (err) {}
+    }
+    return path.join(tmpDir, 'dompetku.json');
+  }
+}
+
+const DATA_FILE = getDataFilePath();
+const DATA_DIR = path.dirname(DATA_FILE);
 
 function getDefaultState(): AppState {
   return {
-    categories: [],
+    categories: [...DEFAULT_CATEGORIES],
     transactions: [],
     monthlyBudgets: {},
     savingsGoals: [],
@@ -31,6 +71,10 @@ function getDefaultState(): AppState {
 }
 
 function ensureDataFile(): AppState {
+  if (inMemoryState) {
+    return inMemoryState;
+  }
+
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -38,14 +82,17 @@ function ensureDataFile(): AppState {
 
     if (!fs.existsSync(DATA_FILE)) {
       const defaultState = getDefaultState();
-      fs.writeFileSync(DATA_FILE, JSON.stringify(defaultState, null, 2), 'utf-8');
+      try {
+        fs.writeFileSync(DATA_FILE, JSON.stringify(defaultState, null, 2), 'utf-8');
+      } catch (e) {}
+      inMemoryState = defaultState;
       return defaultState;
     }
 
     const content = fs.readFileSync(DATA_FILE, 'utf-8');
     const parsed = JSON.parse(content) as AppState;
 
-    if (!parsed.categories) parsed.categories = [];
+    if (!parsed.categories || parsed.categories.length === 0) parsed.categories = [...DEFAULT_CATEGORIES];
     if (!parsed.transactions) parsed.transactions = [];
     if (!parsed.monthlyBudgets) parsed.monthlyBudgets = {};
     if (!parsed.savingsGoals) parsed.savingsGoals = [];
@@ -53,20 +100,30 @@ function ensureDataFile(): AppState {
     if (!parsed.goldSavings) parsed.goldSavings = [];
     if (!parsed.goldTransactions) parsed.goldTransactions = [];
 
+    inMemoryState = parsed;
     return parsed;
   } catch (error) {
-    return getDefaultState();
+    const fallback = getDefaultState();
+    inMemoryState = fallback;
+    return fallback;
   }
 }
 
 function saveData(state: AppState): void {
+  inMemoryState = state;
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
     fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), 'utf-8');
   } catch (error) {
-    // Ignore on readonly serverless environments
+    // If primary write failed, try /tmp fallback
+    try {
+      const tmpPath = path.join(os.tmpdir(), 'dompetku.json');
+      fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
+    } catch (e) {
+      // In-memory state remains intact
+    }
   }
 }
 
@@ -105,9 +162,13 @@ function decodeTxNotes(rawNotes: string | undefined | null, row?: any): {
 }
 
 async function ensureCategoryExistsInSupabase(categoryId: string, userId?: string) {
-  if (!hasSupabaseConfig || !categoryId) return;
+  if (!hasSupabaseConfig || isSupabaseTemporarilyDisabled() || !categoryId) return;
   try {
-    const { data } = await supabase.from('categories').select('id').eq('id', categoryId).maybeSingle();
+    const { data, error } = await supabase.from('categories').select('id').eq('id', categoryId).maybeSingle();
+    if (error) {
+      markSupabaseError(error);
+      return;
+    }
     if (!data) {
       // Auto-create category in Supabase to satisfy foreign key constraint!
       const catName = categoryId
@@ -126,12 +187,14 @@ async function ensureCategoryExistsInSupabase(categoryId: string, userId?: strin
         is_default: true,
       });
     }
-  } catch (e) {}
+  } catch (e) {
+    markSupabaseError(e);
+  }
 }
 
 export async function getTransactions(filter?: TransactionFilter): Promise<Transaction[]> {
   // 1. Try Supabase
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       let query = supabase
         .from('transactions')
@@ -140,7 +203,9 @@ export async function getTransactions(filter?: TransactionFilter): Promise<Trans
 
       const { data, error } = await query;
 
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (Array.isArray(data)) {
         let list: Transaction[] = data.map((row) => {
           const decoded = decodeTxNotes(row.notes, row);
           return {
@@ -211,7 +276,7 @@ export async function getTransactions(filter?: TransactionFilter): Promise<Trans
         return list;
       }
     } catch (err) {
-      console.error('getTransactions Supabase error:', err);
+      markSupabaseError(err);
     }
   }
 
@@ -274,7 +339,7 @@ export async function getTransactions(filter?: TransactionFilter): Promise<Trans
 }
 
 export async function getTransaction(id: string): Promise<Transaction | null> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       const { data, error } = await supabase
         .from('transactions')
@@ -282,7 +347,9 @@ export async function getTransaction(id: string): Promise<Transaction | null> {
         .eq('id', id)
         .single();
 
-      if (!error && data) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (data) {
         const decoded = decodeTxNotes(data.notes, data);
         return {
           id: data.id,
@@ -299,7 +366,7 @@ export async function getTransaction(id: string): Promise<Transaction | null> {
         };
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -325,7 +392,7 @@ export async function createTransaction(
   // 2. Encode type and userId into notes
   const metaNotes = encodeTxNotes(newTx.notes, { type: newTx.type, userId: newTx.userId });
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       // Attempt 1: Full payload with type and user_id
       const { error } = await supabase.from('transactions').insert({
@@ -357,11 +424,11 @@ export async function createTransaction(
         });
 
         if (retryError) {
-          console.error('Supabase createTransaction retry failed:', retryError);
+          markSupabaseError(retryError);
         }
       }
     } catch (e) {
-      console.error('Supabase createTransaction exception:', e);
+      markSupabaseError(e);
     }
   }
 
@@ -382,7 +449,7 @@ export async function updateTransaction(
     await ensureCategoryExistsInSupabase(payload.categoryId, payload.userId);
   }
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       const { data: existing } = await supabase
         .from('transactions')
@@ -414,10 +481,11 @@ export async function updateTransaction(
       if (error) {
         delete fullUpdate.type;
         delete fullUpdate.user_id;
-        await supabase.from('transactions').update(fullUpdate).eq('id', id);
+        const { error: retryError } = await supabase.from('transactions').update(fullUpdate).eq('id', id);
+        if (retryError) markSupabaseError(retryError);
       }
     } catch (e) {
-      console.error('updateTransaction Supabase error:', e);
+      markSupabaseError(e);
     }
   }
 
@@ -455,16 +523,16 @@ export async function updateTransaction(
 
 export async function deleteTransaction(id: string): Promise<boolean> {
   let supabaseDeleted = false;
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       const { error } = await supabase.from('transactions').delete().eq('id', id);
       if (!error) {
         supabaseDeleted = true;
       } else {
-        console.error('Supabase delete transaction error:', error);
+        markSupabaseError(error);
       }
     } catch (e) {
-      console.error('Supabase delete transaction exception:', e);
+      markSupabaseError(e);
     }
   }
 
@@ -483,13 +551,15 @@ export async function deleteTransaction(id: string): Promise<boolean> {
 
 // CATEGORIES
 export async function getCategories(userId?: string): Promise<Category[]> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       const { data, error } = await supabase
         .from('categories')
         .select('*');
 
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (Array.isArray(data)) {
         return data.map((row) => ({
           id: row.id,
           userId: row.user_id || undefined,
@@ -501,7 +571,7 @@ export async function getCategories(userId?: string): Promise<Category[]> {
         }));
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -515,7 +585,7 @@ export async function createCategory(payload: Omit<Category, 'id'>): Promise<Cat
     id: `cat-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
   };
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       const catData: Record<string, any> = {
         id: newCat.id,
@@ -532,10 +602,11 @@ export async function createCategory(payload: Omit<Category, 'id'>): Promise<Cat
       const { error } = await supabase.from('categories').insert(catData);
       if (error) {
         delete catData.user_id;
-        await supabase.from('categories').insert(catData);
+        const { error: retryError } = await supabase.from('categories').insert(catData);
+        if (retryError) markSupabaseError(retryError);
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -549,7 +620,7 @@ export async function updateCategory(
   id: string,
   payload: Partial<Omit<Category, 'id'>>
 ): Promise<Category | null> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       const updateData: Record<string, any> = {};
       if (payload.name !== undefined) updateData.name = payload.name;
@@ -557,9 +628,10 @@ export async function updateCategory(
       if (payload.color !== undefined) updateData.color = payload.color;
       if (payload.budgetLimit !== undefined) updateData.budget_limit = payload.budgetLimit;
 
-      await supabase.from('categories').update(updateData).eq('id', id);
+      const { error } = await supabase.from('categories').update(updateData).eq('id', id);
+      if (error) markSupabaseError(error);
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -587,25 +659,27 @@ export async function deleteCategory(id: string): Promise<{ success: boolean; me
     };
   }
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       // Check if any transaction in Supabase uses this category
-      const { data: usedTxs } = await supabase
+      const { data: usedTxs, error } = await supabase
         .from('transactions')
         .select('id')
         .eq('category_id', id)
         .limit(1);
 
-      if (usedTxs && usedTxs.length > 0) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (usedTxs && usedTxs.length > 0) {
         return {
           success: false,
           message: 'Kategori ini tidak dapat dihapus karena masih digunakan dalam riwayat transaksi!',
         };
+      } else {
+        await supabase.from('categories').delete().eq('id', id);
       }
-
-      await supabase.from('categories').delete().eq('id', id);
     } catch (e) {
-      console.error('Supabase delete category error:', e);
+      markSupabaseError(e);
     }
   }
 
@@ -616,13 +690,15 @@ export async function deleteCategory(id: string): Promise<{ success: boolean; me
 
 // BUDGETS
 export async function getMonthlyBudgets(userId?: string): Promise<Record<string, number>> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       const { data, error } = await supabase
         .from('monthly_budgets')
         .select('*');
 
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (Array.isArray(data)) {
         const budgetsMap: Record<string, number> = {};
         data.forEach((row) => {
           const my = row.month_year;
@@ -639,7 +715,7 @@ export async function getMonthlyBudgets(userId?: string): Promise<Record<string,
         return budgetsMap;
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -664,7 +740,7 @@ export async function setMonthlyBudget(
   const safeAmount = Math.max(0, amount);
   const now = new Date().toISOString();
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       // Try with user_id first
       const { error } = await supabase.from('monthly_budgets').upsert(
@@ -679,7 +755,7 @@ export async function setMonthlyBudget(
 
       // Fallback if user_id column doesn't exist
       if (error) {
-        await supabase.from('monthly_budgets').upsert(
+        const { error: retryError } = await supabase.from('monthly_budgets').upsert(
           {
             month_year: monthYear,
             amount: safeAmount,
@@ -687,9 +763,10 @@ export async function setMonthlyBudget(
           },
           { onConflict: 'month_year' }
         );
+        if (retryError) markSupabaseError(retryError);
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -705,20 +782,62 @@ export async function setMonthlyBudget(
 
 // BACKUP & RESTORE
 export async function getAppState(userId?: string): Promise<AppState> {
-  const [categories, transactions, monthlyBudgets] = await Promise.all([
+  const [
+    categories,
+    transactions,
+    monthlyBudgets,
+    savingsGoals,
+    savingsTransactions,
+    goldSavings,
+    goldTransactions,
+  ] = await Promise.all([
     getCategories(userId),
     getTransactions(userId ? { userId } : undefined),
     getMonthlyBudgets(userId),
+    getSavingsGoals(userId),
+    getSavingsTransactions(userId),
+    getGoldSavings(userId),
+    getGoldTransactions(userId),
   ]);
 
-  return { categories, transactions, monthlyBudgets };
+  return {
+    categories,
+    transactions,
+    monthlyBudgets,
+    savingsGoals,
+    savingsTransactions,
+    goldSavings,
+    goldTransactions,
+  };
 }
 
 export async function restoreAppState(newState: AppState): Promise<boolean> {
-  if (!newState || !Array.isArray(newState.categories) || !Array.isArray(newState.transactions)) {
+  if (!newState) {
     throw new Error('Format data backup tidak valid!');
   }
-  saveData(newState);
+  const state = ensureDataFile();
+  if (Array.isArray(newState.categories) && newState.categories.length > 0) {
+    state.categories = newState.categories;
+  }
+  if (Array.isArray(newState.transactions)) {
+    state.transactions = newState.transactions;
+  }
+  if (newState.monthlyBudgets && typeof newState.monthlyBudgets === 'object') {
+    state.monthlyBudgets = { ...state.monthlyBudgets, ...newState.monthlyBudgets };
+  }
+  if (Array.isArray(newState.savingsGoals)) {
+    state.savingsGoals = newState.savingsGoals;
+  }
+  if (Array.isArray(newState.savingsTransactions)) {
+    state.savingsTransactions = newState.savingsTransactions;
+  }
+  if (Array.isArray(newState.goldSavings)) {
+    state.goldSavings = newState.goldSavings;
+  }
+  if (Array.isArray(newState.goldTransactions)) {
+    state.goldTransactions = newState.goldTransactions;
+  }
+  saveData(state);
   return true;
 }
 
@@ -760,7 +879,7 @@ export async function seedDemoData(userId?: string): Promise<AppState> {
 }
 
 export async function resetAllData(userId?: string): Promise<AppState> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       if (userId) {
         await supabase.from('transactions').delete().eq('user_id', userId);
@@ -768,7 +887,7 @@ export async function resetAllData(userId?: string): Promise<AppState> {
         await supabase.from('transactions').delete().neq('id', '');
       }
     } catch (e) {
-      console.error('Supabase reset transactions error:', e);
+      markSupabaseError(e);
     }
   }
 
@@ -794,12 +913,14 @@ export async function resetAllData(userId?: string): Promise<AppState> {
 // -------------------------------------------------------------
 
 export async function getSavingsGoals(userId?: string): Promise<SavingsGoal[]> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       let query = supabase.from('savings_goals').select('*').order('created_at', { ascending: false });
       if (userId) query = query.eq('user_id', userId);
       const { data, error } = await query;
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (Array.isArray(data)) {
         return data.map((row) => ({
           id: row.id,
           userId: row.user_id,
@@ -814,7 +935,7 @@ export async function getSavingsGoals(userId?: string): Promise<SavingsGoal[]> {
         }));
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -835,9 +956,9 @@ export async function saveSavingsGoal(goal: SavingsGoal): Promise<SavingsGoal> {
     updatedAt: now,
   };
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
-      await supabase.from('savings_goals').upsert({
+      const { error } = await supabase.from('savings_goals').upsert({
         id: toSave.id,
         user_id: toSave.userId || null,
         title: toSave.title,
@@ -848,8 +969,9 @@ export async function saveSavingsGoal(goal: SavingsGoal): Promise<SavingsGoal> {
         icon: toSave.icon,
         updated_at: toSave.updatedAt,
       });
+      if (error) markSupabaseError(error);
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -866,11 +988,12 @@ export async function saveSavingsGoal(goal: SavingsGoal): Promise<SavingsGoal> {
 }
 
 export async function deleteSavingsGoal(id: string, userId?: string): Promise<boolean> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
-      await supabase.from('savings_goals').delete().eq('id', id);
+      const { error } = await supabase.from('savings_goals').delete().eq('id', id);
+      if (error) markSupabaseError(error);
     } catch (e) {
-      console.error('Supabase delete savings goal error:', e);
+      markSupabaseError(e);
     }
   }
 
@@ -888,12 +1011,14 @@ export async function deleteSavingsGoal(id: string, userId?: string): Promise<bo
 }
 
 export async function getSavingsTransactions(userId?: string): Promise<SavingsTransaction[]> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       let query = supabase.from('savings_transactions').select('*').order('date', { ascending: false });
       if (userId) query = query.eq('user_id', userId);
       const { data, error } = await query;
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (Array.isArray(data)) {
         return data.map((row) => ({
           id: row.id,
           userId: row.user_id,
@@ -907,7 +1032,7 @@ export async function getSavingsTransactions(userId?: string): Promise<SavingsTr
         }));
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -927,9 +1052,9 @@ export async function saveSavingsTransaction(tx: SavingsTransaction): Promise<Sa
     createdAt: tx.createdAt || now,
   };
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
-      await supabase.from('savings_transactions').upsert({
+      const { error } = await supabase.from('savings_transactions').upsert({
         id: toSave.id,
         user_id: toSave.userId || null,
         goal_id: toSave.goalId || null,
@@ -940,8 +1065,9 @@ export async function saveSavingsTransaction(tx: SavingsTransaction): Promise<Sa
         notes: toSave.notes || null,
         created_at: toSave.createdAt,
       });
+      if (error) markSupabaseError(error);
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -961,10 +1087,12 @@ export async function saveSavingsTransaction(tx: SavingsTransaction): Promise<Sa
       const delta = toSave.type === 'deposit' ? toSave.amount : -toSave.amount;
       goal.currentAmount = Math.max(0, (goal.currentAmount || 0) + delta);
       goal.updatedAt = now;
-      if (hasSupabaseConfig) {
+      if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
         try {
           await supabase.from('savings_goals').update({ current_amount: goal.currentAmount }).eq('id', goal.id);
-        } catch (e) {}
+        } catch (e) {
+          markSupabaseError(e);
+        }
       }
     }
   }
@@ -974,7 +1102,7 @@ export async function saveSavingsTransaction(tx: SavingsTransaction): Promise<Sa
 }
 
 export async function deleteSavingsTransaction(id: string, userId?: string): Promise<boolean> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       // Revert goal amount in Supabase if linked to a goal
       const { data: txRow } = await supabase
@@ -1000,9 +1128,10 @@ export async function deleteSavingsTransaction(id: string, userId?: string): Pro
         }
       }
 
-      await supabase.from('savings_transactions').delete().eq('id', id);
+      const { error } = await supabase.from('savings_transactions').delete().eq('id', id);
+      if (error) markSupabaseError(error);
     } catch (e) {
-      console.error('Supabase delete savings transaction exception:', e);
+      markSupabaseError(e);
     }
   }
 
@@ -1028,12 +1157,14 @@ export async function deleteSavingsTransaction(id: string, userId?: string): Pro
 // -------------------------------------------------------------
 
 export async function getGoldSavings(userId?: string): Promise<GoldSavings[]> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       let query = supabase.from('gold_savings').select('*').order('purchase_date', { ascending: false });
       if (userId) query = query.eq('user_id', userId);
       const { data, error } = await query;
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (Array.isArray(data)) {
         return data.map((row) => ({
           id: row.id,
           userId: row.user_id,
@@ -1055,7 +1186,7 @@ export async function getGoldSavings(userId?: string): Promise<GoldSavings[]> {
         }));
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -1084,9 +1215,9 @@ export async function saveGoldSavings(item: GoldSavings): Promise<GoldSavings> {
     updatedAt: now,
   };
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
-      await supabase.from('gold_savings').upsert({
+      const { error } = await supabase.from('gold_savings').upsert({
         id: toSave.id,
         user_id: toSave.userId || null,
         type: toSave.type,
@@ -1104,8 +1235,9 @@ export async function saveGoldSavings(item: GoldSavings): Promise<GoldSavings> {
         notes: toSave.notes || null,
         updated_at: toSave.updatedAt,
       });
+      if (error) markSupabaseError(error);
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -1122,11 +1254,12 @@ export async function saveGoldSavings(item: GoldSavings): Promise<GoldSavings> {
 }
 
 export async function deleteGoldSavings(id: string, userId?: string): Promise<boolean> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
-      await supabase.from('gold_savings').delete().eq('id', id);
+      const { error } = await supabase.from('gold_savings').delete().eq('id', id);
+      if (error) markSupabaseError(error);
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -1139,12 +1272,14 @@ export async function deleteGoldSavings(id: string, userId?: string): Promise<bo
 }
 
 export async function getGoldTransactions(userId?: string): Promise<GoldTransaction[]> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
       let query = supabase.from('gold_transactions').select('*').order('date', { ascending: false });
       if (userId) query = query.eq('user_id', userId);
       const { data, error } = await query;
-      if (!error && Array.isArray(data)) {
+      if (error) {
+        markSupabaseError(error);
+      } else if (Array.isArray(data)) {
         return data.map((row) => ({
           id: row.id,
           userId: row.user_id,
@@ -1160,7 +1295,7 @@ export async function getGoldTransactions(userId?: string): Promise<GoldTransact
         }));
       }
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -1180,9 +1315,9 @@ export async function saveGoldTransaction(tx: GoldTransaction): Promise<GoldTran
     createdAt: tx.createdAt || now,
   };
 
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
-      await supabase.from('gold_transactions').upsert({
+      const { error } = await supabase.from('gold_transactions').upsert({
         id: toSave.id,
         user_id: toSave.userId || null,
         gold_id: toSave.goldId || null,
@@ -1195,8 +1330,9 @@ export async function saveGoldTransaction(tx: GoldTransaction): Promise<GoldTran
         notes: toSave.notes || null,
         created_at: toSave.createdAt,
       });
+      if (error) markSupabaseError(error);
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 
@@ -1213,11 +1349,12 @@ export async function saveGoldTransaction(tx: GoldTransaction): Promise<GoldTran
 }
 
 export async function deleteGoldTransaction(id: string, userId?: string): Promise<boolean> {
-  if (hasSupabaseConfig) {
+  if (hasSupabaseConfig && !isSupabaseTemporarilyDisabled()) {
     try {
-      await supabase.from('gold_transactions').delete().eq('id', id);
+      const { error } = await supabase.from('gold_transactions').delete().eq('id', id);
+      if (error) markSupabaseError(error);
     } catch (e) {
-      // fallback
+      markSupabaseError(e);
     }
   }
 

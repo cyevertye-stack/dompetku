@@ -102,48 +102,146 @@ export function SavingsView({
     setIsModalOpen(true);
   };
 
+  const updateLocalCache = (updater: (cached: any) => void) => {
+    if (typeof window === 'undefined') return;
+    try {
+      const cacheKey = userId ? `dompetku-cache-${userId}` : 'dompetku-cache-default';
+      const raw = localStorage.getItem(cacheKey);
+      const cached = raw ? JSON.parse(raw) : {};
+      updater(cached);
+      localStorage.setItem(cacheKey, JSON.stringify(cached));
+    } catch (e) {}
+  };
+
   const handleSaveTransaction = async (txData: Partial<SavingsTransaction>) => {
-    const res = await fetch('/api/savings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'transaction',
-        transaction: txData,
-        userId,
-      }),
+    const newTx: SavingsTransaction = {
+      id: `sav-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      userId,
+      goalId: txData.goalId,
+      goalTitle: txData.goalTitle,
+      type: txData.type || 'deposit',
+      amount: txData.amount || 0,
+      date: txData.date || new Date().toISOString().split('T')[0],
+      notes: txData.notes || '',
+      createdAt: new Date().toISOString(),
+      ...txData,
+    };
+
+    updateLocalCache((cached) => {
+      if (!cached.savingsTransactions) cached.savingsTransactions = [];
+      cached.savingsTransactions.unshift(newTx);
+      if (newTx.goalId && Array.isArray(cached.savingsGoals)) {
+        const goal = cached.savingsGoals.find((g: any) => g.id === newTx.goalId);
+        if (goal) {
+          const delta = newTx.type === 'deposit' ? newTx.amount : -newTx.amount;
+          goal.currentAmount = Math.max(0, (goal.currentAmount || 0) + delta);
+        }
+      }
     });
-    const result = await res.json();
-    if (!result.success) throw new Error(result.error);
+
+    try {
+      await fetch('/api/savings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'transaction',
+          transaction: newTx,
+          userId,
+        }),
+      });
+    } catch (e) {}
     onRefresh();
   };
 
   const handleSaveGoal = async (goalData: Partial<SavingsGoal>) => {
-    const res = await fetch('/api/savings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'goal',
-        goal: goalData,
-        userId,
-      }),
+    const newGoal: SavingsGoal = {
+      id: goalData.id || `goal-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      userId,
+      title: goalData.title || '',
+      targetAmount: goalData.targetAmount || 0,
+      currentAmount: goalData.currentAmount || 0,
+      targetDate: goalData.targetDate,
+      color: goalData.color || '#10B981',
+      icon: goalData.icon || 'PiggyBank',
+      createdAt: goalData.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ...goalData,
+    };
+
+    updateLocalCache((cached) => {
+      if (!cached.savingsGoals) cached.savingsGoals = [];
+      const idx = cached.savingsGoals.findIndex((g: any) => g.id === newGoal.id);
+      if (idx >= 0) {
+        cached.savingsGoals[idx] = newGoal;
+      } else {
+        cached.savingsGoals.unshift(newGoal);
+      }
     });
-    const result = await res.json();
-    if (!result.success) throw new Error(result.error);
+
+    try {
+      await fetch('/api/savings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'goal',
+          goal: newGoal,
+          userId,
+        }),
+      });
+    } catch (e) {}
     onRefresh();
   };
 
   const handleSaveGold = async (goldData: Partial<GoldSavings>) => {
-    const res = await fetch('/api/savings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'gold',
-        gold: goldData,
-        userId,
-      }),
+    const pricePerGram =
+      (goldData.pricePerGram || 0) > 0
+        ? goldData.pricePerGram!
+        : (goldData.weightGrams || 0) > 0
+        ? Math.round((goldData.purchasePrice || 0) / goldData.weightGrams!)
+        : 0;
+
+    const newGold: GoldSavings = {
+      id: goldData.id || `gold-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      userId,
+      type: goldData.type || 'Antam',
+      karat: goldData.karat || '24K',
+      jewelryType: goldData.jewelryType,
+      itemName: goldData.itemName,
+      storeName: goldData.storeName,
+      weightGrams: goldData.weightGrams || 0,
+      purchasePrice: goldData.purchasePrice || 0,
+      pricePerGram,
+      currentEstimatedPricePerGram: goldData.currentEstimatedPricePerGram,
+      purchaseDate: goldData.purchaseDate || new Date().toISOString().split('T')[0],
+      storageLocation: goldData.storageLocation || '',
+      serialNumber: goldData.serialNumber || '',
+      notes: goldData.notes || '',
+      createdAt: goldData.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ...goldData,
+    };
+
+    updateLocalCache((cached) => {
+      if (!cached.goldSavings) cached.goldSavings = [];
+      const idx = cached.goldSavings.findIndex((g: any) => g.id === newGold.id);
+      if (idx >= 0) {
+        cached.goldSavings[idx] = newGold;
+      } else {
+        cached.goldSavings.unshift(newGold);
+      }
     });
-    const result = await res.json();
-    if (!result.success) throw new Error(result.error);
+
+    try {
+      await fetch('/api/savings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'gold',
+          gold: newGold,
+          userId,
+        }),
+      });
+    } catch (e) {}
     onRefresh();
   };
 

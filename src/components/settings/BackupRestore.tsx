@@ -39,10 +39,34 @@ export function BackupRestore({
   const handleDownloadBackup = async () => {
     try {
       setIsProcessing(true);
-      const res = await fetch('/api/backup');
-      if (!res.ok) throw new Error('Gagal mengunduh backup');
+      let dataToDownload: any = null;
 
-      const blob = await res.blob();
+      // 1. Try server backup
+      try {
+        const res = await fetch('/api/backup');
+        if (res.ok) {
+          dataToDownload = await res.json();
+        }
+      } catch (e) {}
+
+      // 2. Fallback or merge with local browser cache
+      const cacheKey = userId ? `dompetku-cache-${userId}` : 'dompetku-cache-default';
+      try {
+        const raw = localStorage.getItem(cacheKey);
+        if (raw) {
+          const localParsed = JSON.parse(raw);
+          if (!dataToDownload || (dataToDownload.transactions?.length || 0) < (localParsed.transactions?.length || 0)) {
+            dataToDownload = localParsed;
+          }
+        }
+      } catch (e) {}
+
+      if (!dataToDownload) {
+        throw new Error('Tidak ada data yang dapat dicadangkan');
+      }
+
+      const jsonStr = JSON.stringify(dataToDownload, null, 2);
+      const blob = new Blob([jsonStr], { type: 'application/json' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -69,19 +93,27 @@ export function BackupRestore({
       const text = await file.text();
       const json = JSON.parse(text);
 
-      const res = await fetch('/api/backup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(json),
-      });
-
-      const result = await res.json();
-      if (!res.ok || !result.success) {
-        throw new Error(result.message || 'Gagal memulihkan backup');
+      if (!json || typeof json !== 'object') {
+        throw new Error('Format file backup JSON tidak valid');
       }
 
+      // 1. Immediately restore into local browser cache
+      const cacheKey = userId ? `dompetku-cache-${userId}` : 'dompetku-cache-default';
+      try {
+        localStorage.setItem(cacheKey, JSON.stringify(json));
+      } catch (e) {}
+
+      // 2. Also restore into server storage
+      try {
+        await fetch('/api/backup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(json),
+        });
+      } catch (e) {}
+
       await onRefreshData();
-      setStatusMessage({ type: 'success', text: 'Data berhasil dipulihkan dari file backup!' });
+      setStatusMessage({ type: 'success', text: 'Data DompetKu berhasil dipulihkan secara instan!' });
     } catch (err: any) {
       setStatusMessage({
         type: 'error',

@@ -27,7 +27,9 @@ export async function POST(request: NextRequest) {
       sortBy: body.sortBy || 'date-desc',
     };
 
-    const [transactions, categories, budgets, savingsGoals, savingsTransactions, goldSavings] =
+    const clientData = body.clientData || null;
+
+    let [transactions, categories, budgets, savingsGoals, savingsTransactions, goldSavings] =
       await Promise.all([
         getTransactions(filter),
         getCategories(userId),
@@ -36,6 +38,41 @@ export async function POST(request: NextRequest) {
         getSavingsTransactions(userId),
         getGoldSavings(userId),
       ]);
+
+    // Use clientData fallback if server returned empty data
+    if (transactions.length === 0 && clientData?.transactions && clientData.transactions.length > 0) {
+      let filteredClientTxs = [...clientData.transactions];
+      if (filter.month && filter.month !== 'all') {
+        filteredClientTxs = filteredClientTxs.filter((t: any) => t.date && t.date.startsWith(filter.month!));
+      }
+      if (filter.startDate) {
+        filteredClientTxs = filteredClientTxs.filter((t: any) => t.date && t.date >= filter.startDate!);
+      }
+      if (filter.endDate) {
+        filteredClientTxs = filteredClientTxs.filter((t: any) => t.date && t.date <= filter.endDate!);
+      }
+      transactions = filteredClientTxs;
+    }
+
+    if (categories.length === 0 && clientData?.categories && clientData.categories.length > 0) {
+      categories = clientData.categories;
+    }
+
+    if (Object.keys(budgets).length === 0 && clientData?.monthlyBudgets) {
+      budgets = clientData.monthlyBudgets;
+    }
+
+    if (savingsGoals.length === 0 && clientData?.savingsGoals && clientData.savingsGoals.length > 0) {
+      savingsGoals = clientData.savingsGoals;
+    }
+
+    if (savingsTransactions.length === 0 && clientData?.savingsTransactions && clientData.savingsTransactions.length > 0) {
+      savingsTransactions = clientData.savingsTransactions;
+    }
+
+    if (goldSavings.length === 0 && clientData?.goldSavings && clientData.goldSavings.length > 0) {
+      goldSavings = clientData.goldSavings;
+    }
 
     // Determine period label
     let periodLabel = 'Semua Transaksi';
